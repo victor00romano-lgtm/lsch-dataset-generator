@@ -3,8 +3,10 @@
 // Etapa 2: interpolacao e suavizacao. Etapa 3: desenho -> codificacao.
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <iostream>
 #include <thread>
+#include <sys/resource.h>
 #include <opencv2/videoio.hpp>
 #include "queue.hpp"
 #include "render.hpp"
@@ -22,6 +24,18 @@ static constexpr int kFace[107] = {
     168, 6, 197, 195, 5, 4, 1, 98, 327};
 
 struct Item { int index; FramePool::Ptr image; Pose pose; };
+
+// Tempo ocupado em cada estagio (sem contar espera em fila). Cada contador tem uma unica thread escritora.
+struct Busy {
+    double seconds = 0;
+    template <class F> auto time(F&& work) {
+        struct Stop {
+            double& total; std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+            ~Stop() { total += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); }
+        } stop{seconds};
+        return work();
+    }
+};
 
 // Compara com uma pose de referencia (arquivo JSON): erro medio em pixels.
 static void compare(const std::string& path, const std::vector<RenderFrame>& frames) {
@@ -55,16 +69,18 @@ static void compare(const std::string& path, const std::vector<RenderFrame>& fra
 int main(int argc, char** argv) {
     std::string input, output = "animacao.mp4", models = "models", gabarito,
                 font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+    bool bench = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--saida" && i + 1 < argc) output = argv[++i];
+        if (a == "--bench") bench = true;
+        else if (a == "--saida" && i + 1 < argc) output = argv[++i];
         else if (a == "--modelos" && i + 1 < argc) models = argv[++i];
         else if (a == "--gabarito" && i + 1 < argc) gabarito = argv[++i];
         else if (a == "--fonte" && i + 1 < argc) font = argv[++i];
         else input = a;
     }
     if (input.empty()) {
-        std::cerr << "uso: " << argv[0] << " video.mp4 [--saida animacao.mp4] [--gabarito pose.json]\n";
+        std::cerr << "uso: " << argv[0] << " video.mp4 [--saida animacao.mp4] [--gabarito pose.json] [--bench]\n";
         return 2;
     }
     try {
@@ -80,20 +96,23 @@ int main(int argc, char** argv) {
         HandTracker left(env, models, 0), right(env, models, 1);
 
         std::vector<Pose> poses;
+        Busy t_decode, t_body, t_hands, t_draw, t_encode;
         {
             FramePool pool(12, size, CV_8UC3);  // declarado antes das filas: destruido depois delas
             BoundedQueue<Item> decoded(4), with_body(4);
 
             std::jthread hands([&](std::stop_token stop) {
                 while (auto it = with_body.pop(stop)) {
-                    left.process(*it->image, it->pose);
-                    right.process(*it->image, it->pose);
+                    t_hands.time([&] {
+                        left.process(*it->image, it->pose);
+                        right.process(*it->image, it->pose);
+                    });
                     poses.push_back(std::move(it->pose));  // fila FIFO: ordem preservada
                 }
             });
             std::jthread bodies([&](std::stop_token stop) {
                 while (auto it = decoded.pop(stop)) {
-                    body.process(*it->image, it->pose);
+                    t_body.time([&] { body.process(*it->image, it->pose); });
                     with_body.push_wait(std::move(*it), stop);
                 }
                 with_body.close();
@@ -105,7 +124,7 @@ int main(int argc, char** argv) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         buf = pool.acquire();
                     }
-                    if (!cap.read(*buf)) break;
+                    if (!t_decode.time([&] { return cap.read(*buf); })) break;
                     decoded.push_wait(Item{i, std::move(buf), {}}, stop);
                 }
                 decoded.close();
@@ -151,7 +170,7 @@ int main(int argc, char** argv) {
             FramePool pool(8, out_size, CV_8UC3);
             BoundedQueue<FramePool::Ptr> ready(6);
             std::jthread encode([&](std::stop_token stop) {
-                while (auto m = ready.pop(stop)) writer.write(**m);
+                while (auto m = ready.pop(stop)) t_encode.time([&] { writer.write(**m); });
             });
             cv::VideoCapture again(input);
             cv::Mat original;
@@ -164,7 +183,7 @@ int main(int argc, char** argv) {
                 cv::Mat view = (*buf)(cv::Rect(0, 0, left_w, Renderer::kH));
                 cv::resize(original, view, view.size());
                 cv::Mat canvas = (*buf)(cv::Rect(left_w, 0, canvas_w, Renderer::kH));
-                renderer.draw(frames[i], i, fps, canvas);
+                t_draw.time([&] { renderer.draw(frames[i], i, fps, canvas); });
                 ready.push_wait(std::move(buf), {});
             }
             ready.close();
@@ -172,6 +191,20 @@ int main(int argc, char** argv) {
         }
         const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
         std::cout << n << " quadros em " << took.count() << " s -> " << output << "\n";
+        if (bench) {
+            rusage usage{};
+            getrusage(RUSAGE_SELF, &usage);
+            std::printf("| Stage | ms/frame | FPS |\n|---|---:|---:|\n");
+            auto row = [&](const char* name, double s) { std::printf("| %s | %.1f | %.0f |\n", name, 1000 * s / n, n / s); };
+            row("Decode", t_decode.seconds);
+            row("Body and face", t_body.seconds);
+            row("Hands", t_hands.seconds);
+            row("Drawing", t_draw.seconds);
+            row("Encoding", t_encode.seconds);
+            row("**End to end**", took.count());
+            std::printf("\nPeak memory (RSS): %.0f MB. %d frames at %dx%d.\n", usage.ru_maxrss / 1024.0, n,
+                        size.width, size.height);
+        }
         if (!gabarito.empty()) compare(gabarito, frames);
     } catch (const std::exception& e) {
         std::cerr << "erro: " << e.what() << "\n";
