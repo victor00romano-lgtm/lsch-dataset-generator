@@ -1,0 +1,5 @@
+.env
+build/
+lsch_generator
+*.mp4
+*.json
